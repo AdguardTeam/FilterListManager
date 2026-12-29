@@ -190,11 +190,12 @@ pub(super) fn update_filters_action(
         compilation_infos.push((filter_id, filter, compiler));
     }
 
-    // Get latest filters versions
-    // only if at least one index filter is present,
-    // and it is not used diff update
+    // Only fetch the index for non-differential updates of registry filters.
+    // Keep the scheme even if pre-filtering removes all registry filters.
+    let metadata_scheme = should_get_latest_filters_versions
+        .then(|| UrlSchemes::from(get_scheme(&configuration.metadata_url)));
     let last_index_filter_versions = get_latest_filters_versions(
-        should_get_latest_filters_versions,
+        metadata_scheme,
         &shared_http_client,
         configuration.metadata_url.as_str(),
     )?;
@@ -226,6 +227,7 @@ pub(super) fn update_filters_action(
             .filter_update_concurrency
             .clamp(1, DEFAULT_FILTER_UPDATE_CONCURRENCY),
         configuration.filter_update_dispatch_delay_ms.max(0) as u64,
+        metadata_scheme,
     );
 
     // Put here processed_filters
@@ -572,6 +574,7 @@ fn compile_concurrently<'compilers>(
     loose_timeout: u64,
     max_concurrent: usize,
     dispatch_delay_ms: u64,
+    metadata_scheme: Option<UrlSchemes>,
 ) -> Vec<CompilationListEntry<'compilers>> {
     let is_use_timeout = loose_timeout > 0;
     let start_time = Instant::now();
@@ -601,15 +604,19 @@ fn compile_concurrently<'compilers>(
                                 if let Some((index, (filter_id, filter, mut compiler))) =
                                     tasks_list.next()
                                 {
-                                    // Throttle: if less than dispatch_delay has
-                                    // passed since the previous dispatch, sleep
-                                    // only the remainder.  The check runs under
-                                    // the work lock so no two threads can start
-                                    // a request within the same window.
+                                    // Keep both the wait and the timestamp update
+                                    // under the work lock so all workers observe
+                                    // the same interval between dispatches.
                                     if dispatch_delay_ms > 0 {
-                                        let elapsed = last_dispatch.elapsed();
-                                        if elapsed < dispatch_delay {
-                                            std::thread::sleep(dispatch_delay - elapsed);
+                                        let wait = dispatch_wait(
+                                            dispatch_delay,
+                                            last_dispatch.elapsed(),
+                                            index,
+                                            loose_timeout,
+                                            metadata_scheme,
+                                        );
+                                        if !wait.is_zero() {
+                                            std::thread::sleep(wait);
                                         }
                                         *last_dispatch = Instant::now();
                                     }
@@ -679,21 +686,33 @@ fn compile_concurrently<'compilers>(
     compilation_list
 }
 
+/// A web index may have just contacted the same server. For timed updates,
+/// keep the original schedule because the deadline is checked before dispatch.
+fn dispatch_wait(
+    delay: Duration,
+    elapsed: Duration,
+    index: usize,
+    loose_timeout: u64,
+    metadata_scheme: Option<UrlSchemes>,
+) -> Duration {
+    if index == 0 && loose_timeout == 0 && !metadata_scheme.is_some_and(|s| s.is_web_scheme()) {
+        Duration::ZERO
+    } else {
+        delay.saturating_sub(elapsed)
+    }
+}
+
 /// Gets the latest versions of index filters from the server
 fn get_latest_filters_versions(
-    should_get_latest_filters_versions: bool,
+    metadata_scheme: Option<UrlSchemes>,
     shared_http_client: &BlockingClient,
     metadata_url: &str,
 ) -> FLMResult<HashMap<FilterId, String>> {
-    if !should_get_latest_filters_versions {
+    let Some(scheme) = metadata_scheme else {
         return Ok(HashMap::new());
-    }
+    };
 
-    let index = fetch_json_by_scheme::<IndexEntity>(
-        metadata_url,
-        get_scheme(metadata_url).into(),
-        shared_http_client,
-    )?;
+    let index = fetch_json_by_scheme::<IndexEntity>(metadata_url, scheme, shared_http_client)?;
 
     let mut last_index_filter_versions = HashMap::with_capacity(index.filters.len());
     for entity in index.filters {
@@ -705,10 +724,11 @@ fn get_latest_filters_versions(
 
 #[cfg(test)]
 mod tests {
-    use super::update_filters_action;
+    use super::{dispatch_wait, update_filters_action};
     use crate::filters::parser::{
         DIRECTIVE_ELSE, DIRECTIVE_ENDIF, DIRECTIVE_IF, DIRECTIVE_INCLUDE,
     };
+    use crate::io::url_schemes::UrlSchemes;
     use crate::manager::managers::integrity_control_manager::IntegrityControlManager;
     use crate::storage::entities::filter::filter_entity::FilterEntity;
     use crate::storage::entities::filter::filter_include_entity::FilterIncludeEntity;
@@ -729,7 +749,32 @@ mod tests {
     use mimicry::Mock;
     use rusqlite::Connection;
     use std::thread;
+    use std::time::Duration;
     use url::Url;
+
+    #[test]
+    fn test_first_dispatch_wait() {
+        let ms = Duration::from_millis;
+        let first = |scheme, timeout| dispatch_wait(ms(60), ms(17), 0, timeout, scheme);
+
+        assert_eq!(first(None, 0), Duration::ZERO);
+        assert_eq!(first(Some(UrlSchemes::File), 0), Duration::ZERO);
+        assert_eq!(first(Some(UrlSchemes::Http), 0), ms(43));
+        assert_eq!(first(Some(UrlSchemes::Https), 0), ms(43));
+        assert_eq!(first(None, 1), ms(43));
+    }
+
+    #[test]
+    fn test_subsequent_dispatch_wait() {
+        let ms = Duration::from_millis;
+        let wait = |delay, elapsed| dispatch_wait(ms(delay), ms(elapsed), 1, 0, None);
+
+        assert_eq!(wait(60, 0), ms(60));
+        assert_eq!(wait(60, 17), ms(43));
+        assert_eq!(wait(60, 60), Duration::ZERO);
+        assert_eq!(wait(60, 80), Duration::ZERO);
+        assert_eq!(wait(0, 0), Duration::ZERO);
+    }
 
     #[allow(clippy::field_reassign_with_default)]
     #[test]
