@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Filter updates without a timeout now dispatch the first download immediately
+  unless the update fetched an index over HTTP or HTTPS.
+
 ## [2.7.0] - 2026-09-25
 
 ### Added
